@@ -1,0 +1,158 @@
+# =============================================================================
+# Cloud Build — CI/CD Pipeline
+# Enterprise Data Lakehouse — GCP Medallion Architecture
+# =============================================================================
+# Triggered on push to main (paths: project2_gcp_lakehouse/**).
+#
+# Steps:
+#   1. Lint + unit tests
+#   2. Build & push Cloud Run transform service image
+#   3. Apply BigQuery DDL (schema migrations — idempotent)
+#   4. Deploy Cloud Run transform service
+#   5. Deploy Cloud Function (bronze file trigger)
+#   6. Apply Data Catalog governance tags
+#   7. Smoke test — validate row counts in all three layers
+# =============================================================================
+
+steps:
+
+  # ── Step 1: Lint + unit tests ──────────────────────────────────────────────
+  - name: "python:3.11-slim"
+    id: "test"
+    entrypoint: bash
+    args:
+      - "-c"
+      - |
+        cd project2_gcp_lakehouse
+        pip install -r requirements.txt ruff pytest pytest-cov --quiet
+        ruff check .
+        pytest tests/ \
+          --cov=ingestion \
+          --cov=dataflow \
+          --cov=governance \
+          --cov-report=xml:coverage.xml \
+          --cov-fail-under=70 \
+          -q
+    env:
+      - "GCP_PROJECT_ID=${PROJECT_ID}"
+      - "DATAFLOW_RUNNER=DirectRunner"
+
+  # ── Step 2: Build Cloud Run image ──────────────────────────────────────────
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-transform-image"
+    waitFor: ["test"]
+    args:
+      - build
+      - "-t"
+      - "us-east1-docker.pkg.dev/${PROJECT_ID}/lakehouse/transform-service:${SHORT_SHA}"
+      - "-t"
+      - "us-east1-docker.pkg.dev/${PROJECT_ID}/lakehouse/transform-service:latest"
+      - "-f"
+      - "project2_gcp_lakehouse/cloud_run/transform_service/Dockerfile"
+      - "project2_gcp_lakehouse"
+
+  - name: "gcr.io/cloud-builders/docker"
+    id: "push-transform-image"
+    waitFor: ["build-transform-image"]
+    args:
+      - push
+      - "--all-tags"
+      - "us-east1-docker.pkg.dev/${PROJECT_ID}/lakehouse/transform-service"
+
+  # ── Step 3: Apply BigQuery DDL ─────────────────────────────────────────────
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk:slim"
+    id: "apply-bq-ddl"
+    waitFor: ["test"]
+    entrypoint: bash
+    args:
+      - "-c"
+      - |
+        cd project2_gcp_lakehouse
+        sed "s/@project/${PROJECT_ID}/g" bigquery/medallion_schema.sql \
+          | bq query \
+            --project_id=${PROJECT_ID} \
+            --nouse_legacy_sql \
+            --batch
+
+  # ── Step 4: Deploy Cloud Run transform service ─────────────────────────────
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk:slim"
+    id: "deploy-cloud-run"
+    waitFor: ["push-transform-image", "apply-bq-ddl"]
+    entrypoint: bash
+    args:
+      - "-c"
+      - |
+        gcloud run deploy transform-service \
+          --image us-east1-docker.pkg.dev/${PROJECT_ID}/lakehouse/transform-service:${SHORT_SHA} \
+          --region us-east1 \
+          --project ${PROJECT_ID} \
+          --service-account sa-silver-transform@${PROJECT_ID}.iam.gserviceaccount.com \
+          --no-allow-unauthenticated \
+          --memory 1Gi \
+          --timeout 3600 \
+          --max-instances 5 \
+          --set-env-vars GCP_PROJECT_ID=${PROJECT_ID},GCP_REGION=us-east1
+
+  # ── Step 5: Deploy Cloud Function ─────────────────────────────────────────
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk:slim"
+    id: "deploy-cloud-function"
+    waitFor: ["apply-bq-ddl"]
+    entrypoint: bash
+    args:
+      - "-c"
+      - |
+        gcloud functions deploy bronze-file-trigger \
+          --gen2 \
+          --runtime=python311 \
+          --region=us-east1 \
+          --project=${PROJECT_ID} \
+          --source=project2_gcp_lakehouse/cloud_functions/transform_function \
+          --entry-point=handle_gcs_event \
+          --trigger-topic=bronze-landing-notifications \
+          --service-account=sa-bronze-ingest@${PROJECT_ID}.iam.gserviceaccount.com \
+          --set-env-vars GCP_PROJECT_ID=${PROJECT_ID} \
+          --memory=512MB \
+          --timeout=540s \
+          --max-instances=20
+
+  # ── Step 6: Apply Data Catalog governance tags ─────────────────────────────
+  - name: "python:3.11-slim"
+    id: "governance-tagging"
+    waitFor: ["apply-bq-ddl"]
+    entrypoint: bash
+    args:
+      - "-c"
+      - |
+        cd project2_gcp_lakehouse
+        pip install google-cloud-datacatalog --quiet
+        python governance/data_catalog.py \
+          --project ${PROJECT_ID} \
+          --env production
+
+  # ── Step 7: Smoke test ─────────────────────────────────────────────────────
+  - name: "python:3.11-slim"
+    id: "smoke-test"
+    waitFor: ["deploy-cloud-run", "governance-tagging"]
+    entrypoint: bash
+    args:
+      - "-c"
+      - |
+        cd project2_gcp_lakehouse
+        pip install google-cloud-bigquery --quiet
+        python tests/smoke_test.py \
+          --project ${PROJECT_ID} \
+          --env production
+
+images:
+  - "us-east1-docker.pkg.dev/${PROJECT_ID}/lakehouse/transform-service:${SHORT_SHA}"
+  - "us-east1-docker.pkg.dev/${PROJECT_ID}/lakehouse/transform-service:latest"
+
+options:
+  machineType: "E2_HIGHCPU_8"
+  logging: CLOUD_LOGGING_ONLY
+  dynamic_substitutions: true
+
+timeout: "2400s"   # 40-minute total build timeout
+
+substitutions:
+  _ENV: "production"
